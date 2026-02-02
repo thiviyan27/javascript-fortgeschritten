@@ -1,0 +1,243 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>Leaflet Tracking</title>
+
+  <link
+    rel="stylesheet"
+    href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+    integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY="
+    crossorigin=""
+  />
+  <script
+    src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+    integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo="
+    crossorigin=""
+  ></script>
+
+  <style>
+    body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif; }
+    #map { height: 70vh; }
+    .panel {
+      padding: 12px;
+      display: grid;
+      gap: 10px;
+    }
+    .row {
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+      align-items: center;
+    }
+    button {
+      padding: 10px 12px;
+      border: 1px solid #ccc;
+      background: #fff;
+      border-radius: 10px;
+      cursor: pointer;
+    }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .stats { font-size: 14px; color: #222; }
+    .hint { font-size: 13px; color: #555; line-height: 1.35; }
+    .badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: #f2f2f2;
+      border: 1px solid #e6e6e6;
+      font-size: 12px;
+    }
+  </style>
+</head>
+
+<body>
+  <div id="map"></div>
+
+  <div class="panel">
+    <div class="row">
+      <button id="btnStart">▶️ Start Tracking</button>
+      <button id="btnStop" disabled>⏸ Stop</button>
+      <button id="btnCenter" disabled>🎯 Zentrieren</button>
+      <button id="btnClear" disabled>🧹 Route löschen</button>
+      <button id="btnMarker" disabled>📍 Marker setzen</button>
+      <span id="status" class="badge">Status: bereit</span>
+    </div>
+
+    <div class="stats" id="stats">
+      Punkte: 0 · Genauigkeit: — · Speed: — · Letztes Update: —
+    </div>
+
+    <div class="hint">
+      Tipp: Auf iPhone/Android musst du der Seite Standort erlauben. Für bestes GPS: draussen, WLAN aus (optional),
+      und <span class="badge">High Accuracy</span> ist aktiv.
+    </div>
+  </div>
+
+  <script>
+    // --- Map Setup ---
+    const map = L.map('map');
+
+    // Swiss topo tiles (WebMercator / EPSG:3857 passt zu Leaflet Default)
+    const tileUrl =
+      'https://wmts.geo.admin.ch/1.0.0/ch.swisstopo.pixelkarte-farbe/default/current/3857/{z}/{x}/{y}.jpeg';
+
+    const tiles = L.tileLayer(tileUrl, {
+      maxZoom: 19,
+      // (Attribution ist bei vielen Tile-Anbietern erwartet – wenn eure Schule es verlangt, hier drin lassen)
+      attribution: '&copy; swisstopo'
+    });
+
+    tiles.addTo(map);
+
+    // Start view (dein Beispiel)
+    map.setView([46.294791, 7.87771675], 8);
+
+    // --- Tracking State ---
+    let watchId = null;
+    let currentLatLng = null;
+
+    const pathLatLngs = [];
+    const polyline = L.polyline(pathLatLngs, { weight: 4 }).addTo(map);
+
+    // "Mein Standort" als CircleMarker + Accuracy Circle
+    const meMarker = L.circleMarker([0,0], { radius: 8 }).addTo(map);
+    const accuracyCircle = L.circle([0,0], { radius: 0, weight: 1, fillOpacity: 0.1 }).addTo(map);
+
+    // Hide until first fix
+    meMarker.setStyle({ opacity: 0, fillOpacity: 0 });
+    accuracyCircle.setStyle({ opacity: 0, fillOpacity: 0 });
+
+    // --- UI ---
+    const btnStart  = document.getElementById('btnStart');
+    const btnStop   = document.getElementById('btnStop');
+    const btnCenter = document.getElementById('btnCenter');
+    const btnClear  = document.getElementById('btnClear');
+    const btnMarker = document.getElementById('btnMarker');
+    const statusEl  = document.getElementById('status');
+    const statsEl   = document.getElementById('stats');
+
+    const setStatus = (text) => statusEl.textContent = `Status: ${text}`;
+
+    const fmt = (n, digits=1) => (Number.isFinite(n) ? n.toFixed(digits) : '—');
+
+    function updateStats(pos) {
+      const acc = pos?.coords?.accuracy;
+      const spd = pos?.coords?.speed; // m/s (kann null sein)
+      const t = pos?.timestamp ? new Date(pos.timestamp) : null;
+
+      statsEl.textContent =
+        `Punkte: ${pathLatLngs.length} · ` +
+        `Genauigkeit: ${Number.isFinite(acc) ? Math.round(acc) + ' m' : '—'} · ` +
+        `Speed: ${Number.isFinite(spd) ? fmt(spd * 3.6, 1) + ' km/h' : '—'} · ` +
+        `Letztes Update: ${t ? t.toLocaleTimeString() : '—'}`;
+    }
+
+    // Optional: filtere GPS-Rauschen (z.B. nur speichern, wenn mind. 2m Bewegung)
+    function shouldAppendPoint(newLL) {
+      if (pathLatLngs.length === 0) return true;
+      const last = pathLatLngs[pathLatLngs.length - 1];
+      const dist = map.distance(last, newLL); // Meter
+      return dist >= 2; // anpassen: 2–10m je nach gewünschter “Glättung”
+    }
+
+    function onPosition(pos) {
+      const { latitude, longitude, accuracy } = pos.coords;
+      const ll = L.latLng(latitude, longitude);
+      currentLatLng = ll;
+
+      // show + update current marker
+      meMarker.setLatLng(ll).setStyle({ opacity: 1, fillOpacity: 0.8 });
+      accuracyCircle.setLatLng(ll).setRadius(accuracy || 0).setStyle({ opacity: 1, fillOpacity: 0.1 });
+
+      // append to path
+      if (shouldAppendPoint(ll)) {
+        pathLatLngs.push(ll);
+        polyline.setLatLngs(pathLatLngs);
+      }
+
+      // auto-zoom first fix
+      if (pathLatLngs.length === 1) {
+        map.setView(ll, 17);
+      }
+
+      updateStats(pos);
+      setStatus('tracking');
+    }
+
+    function onPositionError(err) {
+      // err.code: 1 permission denied, 2 position unavailable, 3 timeout
+      console.warn(err);
+      setStatus(`Fehler (${err.code}): ${err.message}`);
+    }
+
+    function startTracking() {
+      if (!('geolocation' in navigator)) {
+        setStatus('Geolocation nicht unterstützt');
+        return;
+      }
+      if (watchId !== null) return;
+
+      setStatus('starte…');
+
+      const options = {
+        enableHighAccuracy: true,  // GPS nutzen
+        maximumAge: 0,             // keine alten Caches
+        timeout: 15000             // 15s
+      };
+
+      watchId = navigator.geolocation.watchPosition(onPosition, onPositionError, options);
+
+      btnStart.disabled = true;
+      btnStop.disabled = false;
+      btnCenter.disabled = false;
+      btnClear.disabled = false;
+      btnMarker.disabled = false;
+    }
+
+    function stopTracking() {
+      if (watchId === null) return;
+      navigator.geolocation.clearWatch(watchId);
+      watchId = null;
+
+      setStatus('gestoppt');
+
+      btnStart.disabled = false;
+      btnStop.disabled = true;
+    }
+
+    function centerOnMe() {
+      if (!currentLatLng) return;
+      map.setView(currentLatLng, Math.max(map.getZoom(), 17));
+    }
+
+    function clearRoute() {
+      pathLatLngs.length = 0;
+      polyline.setLatLngs(pathLatLngs);
+      updateStats(null);
+      setStatus(watchId === null ? 'bereit' : 'tracking');
+    }
+
+    function addMarkerHere() {
+      if (!currentLatLng) return;
+      L.marker(currentLatLng).addTo(map)
+        .bindPopup(`Marker<br>Lat: ${fmt(currentLatLng.lat, 5)}<br>Lng: ${fmt(currentLatLng.lng, 5)}`)
+        .openPopup();
+    }
+
+    // --- Wire buttons ---
+    btnStart.addEventListener('click', startTracking);
+    btnStop.addEventListener('click', stopTracking);
+    btnCenter.addEventListener('click', centerOnMe);
+    btnClear.addEventListener('click', clearRoute);
+    btnMarker.addEventListener('click', addMarkerHere);
+
+    // Optional: tap on map sets marker (Bonus)
+    map.on('click', (e) => {
+      L.marker(e.latlng).addTo(map)
+        .bindPopup(`Map Marker<br>Lat: ${fmt(e.latlng.lat, 5)}<br>Lng: ${fmt(e.latlng.lng, 5)}`);
+    });
+  </script>
+</body>
+</html>
